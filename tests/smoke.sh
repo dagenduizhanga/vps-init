@@ -91,6 +91,19 @@ hangup() (
 )
 check "终端关闭后恢复命令仍能写入日志" hangup
 
+# shellcheck disable=SC2317,SC2329,SC2034
+interrupted_rules() (
+  # shellcheck source=modules/firewall.sh
+  source "$ROOT/modules/firewall.sh" --help >/dev/null
+  run_task() { :; }
+  save_state() { :; }
+  BACKEND=ufw S_RULES='22/tcp 443/tcp 8443/tcp 53/udp'
+  IFS=''
+  revert 0 8443/tcp 53/udp
+  [[ $S_RULES == '22/tcp 443/tcp' ]]
+)
+check "输入中断留下空 IFS 时，逐条清理本次规则并保留旧记录" interrupted_rules
+
 printf '\n冒烟测试%s\n' "$( ((fail_count == 0)) && echo '全部通过' || echo "失败 $fail_count 项")"
 ((fail_count == 0))
 

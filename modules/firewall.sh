@@ -275,6 +275,7 @@ disable_backend() {
 # revert 是否关闭防火墙 规则…：撤销指定的修改，并同步更新状态记录
 revert() {
   local disable=$1 rule kept item failed=0
+  local -a recorded
   shift
   if ((disable)); then
     run_task "关闭 $(backend_name "$BACKEND")" disable_backend "$disable" ||
@@ -286,7 +287,11 @@ revert() {
   for rule in "$@"; do
     if ! run_task "删除规则 $rule" delete_rule "$rule"; then failed=1; continue; fi
     kept=''
-    for item in $S_RULES; do [[ $item == "$rule" ]] || kept+="${kept:+ }$item"; done
+    # 中断 read 时，退出处理函数可能继承空的 IFS。按记录格式显式拆分。
+    IFS=' ' read -r -a recorded <<<"$S_RULES"
+    for item in ${recorded[@]+"${recorded[@]}"}; do
+      [[ $item == "$rule" ]] || kept+="${kept:+ }$item"
+    done
     S_RULES=$kept
     save_state || return 1
   done

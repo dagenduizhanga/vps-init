@@ -73,14 +73,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [debian:11, debian:12, debian:13, ubuntu:20.04, ubuntu:22.04, ubuntu:24.04, ubuntu:26.04, almalinux:9]
+        image: ["debian:11", "debian:12", "debian:13", "ubuntu:20.04", "ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "almalinux:9"]
     steps:
       - uses: actions/checkout@v4
       - name: 安装 OpenSSH
         run: |
           if command -v apt-get >/dev/null; then
-            # Debian 11 长期支持已结束，安全源的软件包已下架，改从主仓库安装
-            if grep -q bullseye /etc/os-release; then sed -i '/security/d' /etc/apt/sources.list; fi
+            # 仅在 Debian 11 测试容器中使用官方安全归档，保持 perl 与预装的 perl-base 版本一致。
+            if grep -q bullseye /etc/os-release; then
+              sed -i '/bullseye-security/d' /etc/apt/sources.list
+              echo 'deb http://archive.debian.org/debian-security bullseye-security main' >>/etc/apt/sources.list
+            fi
             apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q openssh-server
           else
             dnf install -y -q openssh-server openssh-clients util-linux && ssh-keygen -A

@@ -97,7 +97,7 @@ verify_connection() {
   local answer
   log_warn "先别关闭这个窗口！请另开终端验证 SSH 登录。3 分钟内未确认将撤销本次配置。"
   printf '  %s（回答 n 会立即撤销） [y/N] ' "$1" >/dev/tty || return 1
-  IFS= read -r -t 180 answer </dev/tty || return 1
+  read -r -t 180 answer </dev/tty || return 1
   [[ $answer =~ ^[Yy]([Ee][Ss])?$ ]]
 }
 

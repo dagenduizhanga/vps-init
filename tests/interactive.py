@@ -252,7 +252,8 @@ def test_firewall_interrupted_during_verification():
         assert ufw_state()[0]
         c.kill(sig)
         assert finish(c) == 128 + sig
-        assert ufw_state() == (False, ["allow 443/tcp"]) and fw_state_file() is None
+        after = ufw_state(), fw_state_file()
+        assert after == ((False, ["allow 443/tcp"]), None), (sig, after)
 
 
 def test_firewall_interrupted_keeps_previous_run():
@@ -267,7 +268,8 @@ def test_firewall_interrupted_keeps_previous_run():
     c.expect("新窗口能连上吗")
     c.sendcontrol("c")
     assert finish(c) == 130
-    assert (ufw_state(), fw_state_file()) == before
+    after = ufw_state(), fw_state_file()
+    assert after == before, (before, after)
 
 
 def test_firewall_lost_ssh_rule_during_confirmation():
