@@ -30,6 +30,7 @@ tz_now() {
   echo "$tz"
 }
 
+# shellcheck source=/dev/null
 . /etc/os-release
 echo "系统：$PRETTY_NAME"
 
@@ -48,7 +49,19 @@ else
 fi
 
 echo "初始化"
-ok "一键初始化（不指定时区，使用默认值）" bash "$SYSTEM"
+run_init() {
+  local rc=0
+  bash "$SYSTEM" "$@" >"$work/init-check" 2>&1 || rc=$?
+  cat "$work/init-check"
+  if ((rc == 3)); then
+    # AlmaLinux 默认软件源可能没有 htop，仅允许这一项未完成。
+    [[ -f /etc/redhat-release ]] && grep -qx '  ! 未能安装：htop' "$work/init-check" &&
+      grep -q '初始化部分完成，待处理：常用工具。' "$work/init-check"
+  else
+    ((rc == 0))
+  fi
+}
+ok "一键初始化（不指定时区，使用默认值）" run_init
 cp "$work/out" "$work/init.out"
 ok "默认时区为 Asia/Singapore" test "$(tz_now)" = Asia/Singapore
 for tool in curl wget git vim htop unzip; do
@@ -59,7 +72,7 @@ for tool in curl wget git vim htop unzip; do
     ok "$tool 未安装时有提示" grep -q "未能安装：.*$tool" "$work/init.out"
   fi
 done
-ok "再次运行" bash "$SYSTEM" init Asia/Singapore
+ok "再次运行" run_init init Asia/Singapore
 ok "再次运行时跳过已设置的时区" grep -q '时区已经是 Asia/Singapore' "$work/last"
 
 echo "状态"
@@ -86,12 +99,12 @@ exercise_batch() (
       touch "$work/$mode/$candidate"
     done
   }
+  install_tools || return 1
   install_tools
-  if [[ $mode == full ]]; then install_tools; fi
 )
 ok "整批安装后再次初始化" exercise_batch full
 ok "两次初始化只调用一次包管理器" test "$(cat "$work/full/calls")" = 'curl wget htop'
-ok "批量部分失败后继续安装其余工具" exercise_batch partial
+fails "批量部分失败后继续补装并报告失败" exercise_batch partial
 ok "失败项单独提示" grep -q '未能安装：wget' "$work/last"
 ok "仅重试仍缺少的工具" test "$(cat "$work/partial/calls")" = $'curl wget htop\nwget\nhtop'
 
@@ -106,7 +119,7 @@ mock_apt=(env "PATH=$work/bin:$PATH" "APT_CALLS=$work/apt.calls" bash "$ROOT/vps
 fails "选项有误时拒绝升级" "${mock_apt[@]}" --yes --typo
 ok "参数错误时没有调用包管理器" test ! -e "$work/apt.calls"
 fails "刷新失败时自动更新返回错误" "${mock_apt[@]}" --yes
-ok "刷新失败后没有运行 upgrade" test "$(cat "$work/apt.calls")" = 'update -q --error-on=any'
+ok "刷新失败后没有运行 upgrade" test "$(cat "$work/apt.calls")" = 'update -q --error-on=any -o Acquire::Retries=2'
 
 if [[ ${SKIP_UPDATE:-} != 1 ]]; then
   echo "系统更新"

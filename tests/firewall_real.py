@@ -133,7 +133,8 @@ def check_failed_test_reverts(port):
 
 def check_ufw_existing_rules():
     """已有的各种 SSH 放行写法都要能认出来，不重复添加规则。"""
-    for rule in (["allow", "22"], ["allow", "OpenSSH"], ["limit", "22/tcp"]):
+    for rule in (["allow", "22"], ["allow", "OpenSSH"], ["limit", "22/tcp"],
+                 ["allow", "22/tcp", "comment", "SSH management"]):
         reset()
         assert sh("ufw", *rule).returncode == 0, rule
         assert sh("ufw", "--force", "enable").returncode == 0

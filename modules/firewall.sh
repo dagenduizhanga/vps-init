@@ -88,7 +88,7 @@ read_firewall() {
   if [[ $BACKEND == firewalld ]]; then
     if is_active firewalld; then ACTIVE=1; else
       rc=$?
-      ((rc == 252)) || { log_error "无法确定 Firewalld 运行状态（$rc）"; return 1; }
+      ((rc == 252)) || { log_error "无法确定 Firewalld 运行状态（${rc}）"; return 1; }
     fi
     return 0
   fi
@@ -96,6 +96,7 @@ read_firewall() {
   if [[ $status == 'Status: active'* ]]; then
     ACTIVE=1
     UFW_RULES=$(awk -v peer="${peer%% *}" '{
+      sub(/[[:space:]]+#.*/, "")
       v6 = /\(v6\)/; gsub(/ \(v6\)/, "")
       for (i=2; i<=NF; i++) if ($i ~ /^(ALLOW|LIMIT|DENY|REJECT)$/) {
         if ($(i+1) == "OUT" || $(i+1) == "FWD") next
@@ -110,7 +111,7 @@ read_firewall() {
       $1 == "ufw" && $2 ~ /^(allow|limit|deny|reject)$/ && $3 != "out" {
         sub(/ comment .*/, "")
         if (NF == 3) {print ($2 ~ /^(deny|reject)$/ ? "deny " : "") $3; next}
-        for (i=3; i<NF; i++) if ($i == "port") print "scoped", $(i+1)
+        for (i=3; i<NF; i++) if ($i == "port" || $i == "app") print "scoped", $(i+1)
       }')
   else
     log_error "无法识别 UFW 的运行状态"; return 1
@@ -150,7 +151,7 @@ plan_allows() {
 
 # 对外监听的端口，每行「端口/协议 进程名」；排除回环和链路本地地址、DHCP 客户端、SSH 端口
 exposed_ports() {
-  command_exists ss || return 0
+  command_exists ss || return 1
   ss -Hltunp 2>/dev/null | awk -v ssh="$PORT/tcp" '{
     proto = $1; addr = $5; port = addr
     sub(/.*:/, "", port); sub(/:[^:]*$/, "", addr)
@@ -218,7 +219,7 @@ add_rule() {
       [[ $scope == offline ]] || record="$spec@$scope"
     fi
     ((rc != 0)) || continue
-    ((rc == 1)) || { log_error "无法核对 $spec 的已有规则（$scope）"; return 1; }
+    ((rc == 1)) || { log_error "无法核对 $spec 的已有规则（${scope}）"; return 1; }
     # 先记录已确认缺少的规则。命令部分生效或进程中断后，--undo 仍能逐条核对。
     if [[ " $S_RULES " != *" $record "* ]]; then
       previous=$S_RULES
@@ -229,7 +230,7 @@ add_rule() {
     if [[ $scope == ufw ]]; then
       run_task "放行 $spec" ufw allow "$spec" || return 1
     else
-      run_task "放行 $spec（$scope）" fwd_cmd "$scope" --add-port="$spec" || return 1
+      run_task "放行 ${spec}（${scope}）" fwd_cmd "$scope" --add-port="$spec" || return 1
     fi
   done
 }
@@ -292,6 +293,12 @@ revert() {
   ((failed == 0)) || { log_error "部分规则未删除，已保留记录，请重试 --undo"; return 1; }
 }
 
+rollback_firewall() {
+  ZONE=$RULE_ZONE
+  revert "$RUN_ENABLED" ${RUN_RULES[@]+"${RUN_RULES[@]}"} || return 1
+  log_warn "已撤销本次修改。请检查云服务商安全组和 SSH 端口 $PORT"
+}
+
 port_spec() {
   local port proto=tcp
   case $1 in
@@ -304,8 +311,12 @@ port_spec() {
 
 # 列出启用后会被挡住的服务，让用户选择一并放行的端口，结果追加到 RULES
 choose_extra_ports() {
-  local spec name input token normalized found i rc
+  local spec name input token normalized found i rc listening
   local -a blocked=() names=() docker=() picked tokens
+  if ! listening=$(exposed_ports); then
+    log_warn "无法用 ss 列出监听端口。请先核对业务端口，必要时用 --allow 指定放行清单"
+    return 0
+  fi
   while read -r spec name; do
     [[ -n $spec ]] || continue
     rc=0; allows "$spec" || rc=$?
@@ -316,10 +327,10 @@ choose_extra_ports() {
     else
       blocked+=("$spec") names+=("$name")
     fi
-  done < <(exposed_ports)
+  done <<<"$listening"
   if ((${#blocked[@]})); then
     printf '\n'
-    log_warn "启用后，下面这些正在对外提供的服务将无法从外部访问："
+    log_warn "启用后，下列监听端口可能无法从外部访问："
     for i in "${!blocked[@]}"; do
       printf '      %s%s%s%s\n' "$(ui_pad "${blocked[i]}" 12)" "$C_DIM" "${names[i]}" "$C_RESET"
     done
@@ -341,7 +352,7 @@ choose_extra_ports() {
         done
         ((found)) || picked+=("$normalized")
       else
-        log_error "看不懂「$token」，请输入端口号，例如 3000 或 51413/udp"
+        log_error "看不懂「${token}」，请输入端口号，例如 3000 或 51413/udp"
         continue 2
       fi
     done
@@ -400,17 +411,18 @@ check() {
     log_ok "防火墙已启用，请求的端口已放行，无需修改"; return 0
   fi
   has_tty || die "防火墙修改需要交互终端，以便确认端口和验证新连接"
-  local planned_backend=$BACKEND rule_zone=$ZONE was_active=$ACTIVE
+  local planned_backend=$BACKEND was_active=$ACTIVE
+  RULE_ZONE=$ZONE
   if [[ -f $STATE || -f $LEGACY_STATE ]]; then
     load_state || die "无法读取已有防火墙记录：$STATE_DIR"
-    [[ $BACKEND == "$planned_backend" && $ZONE == "$rule_zone" ]] ||
+    [[ $BACKEND == "$planned_backend" && $ZONE == "$RULE_ZONE" ]] ||
       die "已有记录属于其他防火墙或区域，请先检查 $STATE_DIR"
   fi
 
   printf '\n'
   log_info "即将执行："
   for rule in ${todo[@]+"${todo[@]}"}; do log_info "• 放行 $rule"; done
-  ((ACTIVE)) || log_info "• 启用 $(backend_name "$BACKEND")：除已放行的端口外，拒绝其他入站连接"
+  ((ACTIVE)) || log_info "• 启用 $(backend_name "$BACKEND")，其他端口按已有规则和默认策略处理"
   log_info "• 云服务商的安全组不受影响，需要时请在服务商控制台另行放行"
   confirm "确认执行？" || { log_info "已取消，防火墙没有任何修改"; return 0; }
 
@@ -418,25 +430,26 @@ check() {
   if [[ $(backend) != "$planned_backend" ]] || ! read_firewall; then
     die "防火墙状态已经变化或无法读取，请重新运行"
   fi
-  if ((ACTIVE != was_active)) || { [[ $BACKEND == firewalld ]] && [[ $(fwd_zone) != "$rule_zone" ]]; }; then
+  if ((ACTIVE != was_active)) || { [[ $BACKEND == firewalld ]] && [[ $(fwd_zone) != "$RULE_ZONE" ]]; }; then
     die "防火墙状态或区域已经变化，请重新运行"
   fi
-  printf '\n'
-  for rule in ${todo[@]+"${todo[@]}"}; do
-    if ! add_rule "$rule"; then
-      revert "$RUN_ENABLED" ${RUN_RULES[@]+"${RUN_RULES[@]}"}
-      die "放行 $rule 失败，已撤销本次修改"
+  # 原本放行的端口可能已被别人关闭，不能按过期的清单启用防火墙。
+  for rule in "${requested[@]}"; do
+    if [[ " ${todo[*]-} " != *" $rule "* ]] && ! plan_allows "$rule"; then
+      die "$rule 的放行策略已经变化，请重新运行"
     fi
+  done
+  printf '\n'
+  guard_changes rollback_firewall
+  for rule in ${todo[@]+"${todo[@]}"}; do
+    add_rule "$rule" || die "放行 $rule 失败"
   done
   if ((!ACTIVE)); then
     RUN_ENABLED=1
     if [[ $BACKEND == firewalld ]] && systemctl is-enabled --quiet firewalld; then RUN_ENABLED=2; fi
     S_ENABLED=$RUN_ENABLED
     save_state # 先记录再启用：即使中途断开，也能用 --undo 撤销
-    if ! run_task "启用 $(backend_name "$BACKEND")" enable_backend; then
-      revert "$RUN_ENABLED" ${RUN_RULES[@]+"${RUN_RULES[@]}"}
-      die "启用防火墙失败，已撤销本次修改"
-    fi
+    run_task "启用 $(backend_name "$BACKEND")" enable_backend || die "启用防火墙失败"
   fi
   # 启用后重新检查。Firewalld 刚启动时，SSH 网卡可能属于默认区域以外的区域，要按实际区域检查
   local verified=1
@@ -449,21 +462,13 @@ check() {
       if ! allows "$rule"; then verified=0; break; fi
     done
   fi
-  if ((!verified)); then
-    ZONE=$rule_zone
-    revert "$RUN_ENABLED" ${RUN_RULES[@]+"${RUN_RULES[@]}"}
-    die "应用后端口检查未通过，已撤销本次修改"
-  fi
-  ZONE=$rule_zone
+  ((verified)) || die "应用后端口检查未通过"
+  ZONE=$RULE_ZONE
 
   printf '\n'
-  log_warn "先别关闭这个窗口！新开一个终端连接 SSH 试试"
-  if confirm "新窗口能连上吗？（回答 n 会立即撤销）"; then
-    log_ok "完成。如需撤销：$(cmd_hint firewall --undo)"
-  else
-    revert "$RUN_ENABLED" ${RUN_RULES[@]+"${RUN_RULES[@]}"}
-    log_warn "已撤销本次修改。请检查云服务商安全组是否放行了 SSH 端口 $PORT"
-  fi
+  verify_connection "新窗口能连上吗？" || return 0
+  commit_changes
+  log_ok "完成。如需撤销：$(cmd_hint firewall --undo)"
 }
 
 undo() {

@@ -2,18 +2,18 @@
 
 [![测试](https://github.com/dagenduizhanga/vps-init/actions/workflows/ci.yml/badge.svg)](https://github.com/dagenduizhanga/vps-init/actions/workflows/ci.yml)
 
-新 VPS 到手后的第一组操作：系统初始化、SSH 密钥登录、防火墙、系统更新。纯 Bash，不需要安装，运行结束不在服务器上留下程序文件。
+新 VPS 到手后，用一个 Bash 菜单设置时区、校时、补齐常用工具，也可以配置 SSH 和防火墙、更新系统。各项独立执行，退出后自动清理下载的源码。
 
 ## 快速开始
 
-用 root 登录 VPS，运行：
+用 root 登录 Linux VPS，打开菜单。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/dagenduizhanga/vps-init/main/install.sh)
 ```
 
 ```text
-  vps-init v0.5.0
+  vps-init v0.6.0
   ──────────────────────────────────────────────
   主机        vps-sg-1 · Debian GNU/Linux 12 (bookworm)
   SSH         密码登录开启中 · root 允许密码 · 0 把公钥
@@ -28,33 +28,46 @@ bash <(curl -fsSL https://raw.githubusercontent.com/dagenduizhanga/vps-init/main
   0  退出
 ```
 
-顶部是服务器的当前状态。新机器按 1 → 2 → 3 的顺序走一遍即可。
+只做基础初始化，选 **1** 即可。默认时区为 `Asia/Singapore`，不会改 SSH、防火墙或升级整个系统。已有服务的机器，建议先做只读预览，无需 root。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/dagenduizhanga/vps-init/main/install.sh) system --check
+```
+
+没有 curl 时，启动器也支持 GNU Wget。
+
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/dagenduizhanga/vps-init/main/install.sh)
+```
+
+**改 SSH 或防火墙前，请保留当前连接，并确认能使用云厂商控制台。** 向导应用后，请另开终端测试登录，在 3 分钟内回到原窗口输入 `y`。拒绝、超时或收到挂断、中断、终止信号时，脚本会尝试恢复本次配置。断电、强制杀进程或系统服务异常时无法保证恢复。新加的公钥会保留。
 
 ## 功能
 
 ### 1. 系统初始化
 
 - 时区默认 `Asia/Singapore`，也可以指定其他时区，例如 `system Asia/Shanghai`
-- 开启自动校时：优先使用已有的 Chrony 或 systemd-timesyncd，都没有时安装 Chrony
+- 保留运行中的校时服务，必要时启动系统校时服务或安装 Chrony。没有运行中的 systemd 或 OpenRC 时跳过校时，容器请检查宿主机时间
 - 批量补齐缺少的 curl、wget、git、vim、htop、unzip。部分安装失败时，只逐个重试仍缺少的工具
-- 重复运行会自动跳过已完成的项目
+- 重复运行会自动跳过已完成的项目。有 flock 的系统会阻止本工具同时执行初始化、时区设置和系统更新
+- `system` 成功返回 `0`，校时或工具安装失败时列出待处理项并返回 `3`。可排除原因后重跑。预览只检查本机状态，不测试软件源或网络
 
 ### 2. SSH 密钥登录
 
 - 粘贴公钥或从 GitHub 账号导入；逐把校验、按指纹去重，误贴私钥会被拦下
 - 关闭密码登录和键盘交互认证，root 只能用密钥登录。注意这对**所有用户**生效；还没配置公钥的普通用户会被列出来提醒
-- 如果已经用 root 的公钥登录过这台服务器，可运行 `ssh --use-existing`，跳过粘贴和向导
+- 如果已经用 root 的公钥登录过这台服务器，可运行 `ssh --use-existing`。只有带 `command=`、`from=` 等选项的公钥时，工具无法确认普通登录可用，会停止。公钥路径含符号链接时也会停止
 - 写入后用 `sshd -T -C` 检查当前 root 连接的规则、实际读取的公钥文件和单把公钥能否满足认证策略。校验失败会恢复本次运行前的配置
-- 完成后请你新开窗口测试；回答登录失败会立即撤销
+- 直接传入公钥、地址或 `--use-existing` 会立即应用，跳过确认和限时验证。请自行验证新连接，失败时在原窗口运行 `ssh --undo`
 
 ### 3. 防火墙
 
 - 只使用已安装的 UFW 或 Firewalld，不擅自安装
-- 先放行当前 SSH 端口：从本次连接读取，读不到就停止，不会猜默认的 22
-- 启用前列出会被挡住的服务（例如 MoviePilot、Jellyfin 的端口），由你选择是否一并放行
+- 从当前连接读取 SSH 端口。控制台操作时，仅在 sshd 配置中端口唯一才自动选择
+- 启用前列出可能受影响的监听端口，由你选择是否一并放行。缺少 `ss` 时会提醒手动核对
 - 已知道业务端口时，可用 `firewall --allow 443 53/udp`。单独的数字表示 TCP。已有防火墙也可补放端口，所有请求都已满足时可在无终端环境直接返回成功
 - 能识别已有的各种放行写法：`22`、`22/tcp`、`OpenSSH`、`limit`、Firewalld 的 `ssh` 服务
-- 完成后同样请你新开窗口测试，失败立即撤销。撤销时，如果防火墙是本工具启用的，会一并关闭
+- 确认后再次核对端口策略。测试新连接失败时只撤销本次改动，包括本次启用的防火墙
 
 > Docker 映射的端口通常绕过本机防火墙；云服务商的安全组需要在服务商控制台另外配置。
 
@@ -69,6 +82,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/dagenduizhanga/vps-init/main
 ```bash
 I=https://raw.githubusercontent.com/dagenduizhanga/vps-init/main/install.sh
 
+bash <(curl -fsSL $I) system --check          # 只读预览，也可在最后指定时区
 bash <(curl -fsSL $I) system                   # 系统初始化（默认 Asia/Singapore）
 bash <(curl -fsSL $I) system Asia/Shanghai     # 指定其他时区
 bash <(curl -fsSL $I) ssh                      # SSH 向导
@@ -79,6 +93,13 @@ bash <(curl -fsSL $I) firewall
 bash <(curl -fsSL $I) firewall --allow 443 53/udp  # 跳过选端口；有修改时仍需确认和新连接验证
 bash <(curl -fsSL $I) update                   # 升级软件包（会先确认；--yes 跳过确认）
 bash <(curl -fsSL $I) status
+```
+
+自动化时建议先检查启动器下载是否成功，再执行。这样第一步网络失败也会返回非零退出码。
+
+```bash
+launcher=$(curl -qfsSL --proto '=https' --connect-timeout 10 --max-time 60 "$I") &&
+  [[ -n $launcher ]] && bash -c "$launcher" install.sh system --check
 ```
 
 ### 撤销
@@ -100,7 +121,7 @@ VPS_INIT_REF=<提交或标签> bash <(curl -fsSL https://raw.githubusercontent.c
 
 ## 安全设计
 
-- **先说明，再确认**：改 SSH 登录方式、启用防火墙、系统更新这些高风险操作，都会先列出方案，确认后才执行；时区、校时这类低风险配置自动完成
+- **交互确认**：SSH 向导、防火墙变更和常规系统更新会先确认。SSH 非交互参数及 `update --yes` 会跳过对应确认
 - **只动自己的文件**：SSH 配置只写 `/etc/ssh/sshd_config.d/00-key-only.conf`，不改 `sshd_config`，也不覆盖别人的同名文件
 - **先校验再生效**：校验失败自动回滚。修改记录保存在 `/var/lib/vps-init/`，撤销只还原本工具改过的内容
 - **不删不猜**：不删除已有公钥和防火墙规则，不修改 SSH 端口，读不到端口时不猜默认值
@@ -110,11 +131,11 @@ VPS_INIT_REF=<提交或标签> bash <(curl -fsSL https://raw.githubusercontent.c
 
 | 系统 | 支持情况 |
 | --- | --- |
-| Debian 11 / 12、Ubuntu 20.04 / 22.04 / 24.04、AlmaLinux 9 | 全部功能；SSH 模块在 CI 中逐一测试 |
+| Debian 11 / 12 / 13、Ubuntu 20.04 / 22.04 / 24.04 / 26.04、AlmaLinux 9 | CI 逐一测试 SSH、系统初始化及更新。防火墙另用 Ubuntu 虚拟机测试 |
 | Rocky Linux 9 等其他 RHEL 9 系 | 预期与 AlmaLinux 9 相同，未单独测试 |
 | 其他使用 APT / DNF / YUM / APK 的发行版 | 系统初始化、更新可用；SSH 模块需要 OpenSSH 8.2+，且 `sshd_config` 已包含 `sshd_config.d` |
 
-需要 Bash 4+ 和 root 权限。
+需要 Bash 4+。远程运行需要 curl 或 GNU Wget、tar、gzip 和 mktemp。修改配置需要 root 权限。
 
 ## 开发
 
@@ -126,7 +147,7 @@ sudo unshare --net -- python3 tests/firewall_real.py   # 真实 UFW：在隔离�
 sudo bash tests/system.sh                              # 系统模块：会改时区、装软件、升级系统，只在一次性环境运行
 ```
 
-CI 在 Debian 11/12、Ubuntu 20.04/22.04/24.04、AlmaLinux 9 容器，以及带真实 systemd、UFW、Firewalld 的虚拟机上运行全部测试。
+冒烟测试包含离线启动器测试，使用本地模拟下载。其余测试仅在一次性 Linux 环境运行。
 
 ```text
 install.sh          远程启动器：下载源码到临时目录运行，结束后清理

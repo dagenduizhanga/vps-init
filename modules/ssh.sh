@@ -33,6 +33,11 @@ EOF
 fingerprint() { ssh-keygen -lf - <<<"$1" 2>/dev/null | awk '{print $2}'; }
 list_auth() { if [[ -f $AUTH ]]; then ssh-keygen -lf "$AUTH" 2>/dev/null || true; fi; }
 
+# 云镜像可能给 root 预置了带 command= 的跳转密钥。能读到指纹不代表能登录。
+has_login_key() {
+  [[ -s $AUTH ]] && awk '$1 ~ /^(ssh-|ecdsa-|sk-)/ {print}' "$AUTH" | ssh-keygen -lf - >/dev/null 2>&1
+}
+
 # 把 ssh-keygen -l 的输出排成「类型  指纹  备注」
 print_keys() {
   awk '{
@@ -44,7 +49,7 @@ print_keys() {
 }
 
 fetch() {
-  local curl_opts=(--proto '=https' -fsSL --connect-timeout 8 --max-time 20 --max-filesize 262144)
+  local curl_opts=(-q --proto '=https' -gfsSL --connect-timeout 8 --max-time 20 --max-filesize 262144)
   case $1 in
     gh:*)
       [[ ${1#gh:} =~ ^[A-Za-z0-9-]+$ ]] || return 1
@@ -68,6 +73,7 @@ add_keys() {
     line=${line%$'\r'}
     [[ -z ${line//[[:space:]]/} || $line == \#* ]] && continue
     read -r type blob _ <<<"$line"
+    [[ $type =~ ^(ssh-|ecdsa-|sk-) ]] || { log_error "请粘贴不含额外选项的 SSH 公钥"; return 1; }
     [[ -n $(fingerprint "$line") ]] || { log_error "无效公钥：$type ${blob:0:16}…"; return 1; }
     new+=("$line")
   done <<<"$1"
@@ -81,6 +87,7 @@ sshd_version() { { ssh -V || sshd -V; } 2>&1 | grep -oE 'OpenSSH_[0-9.]+(p[0-9]+
 
 precheck() {
   command_exists sshd || die "没有找到 sshd，请先安装 openssh-server"
+  command_exists ssh-keygen || die "没有找到 ssh-keygen，无法校验公钥"
   check_drop_owner
   # Debian/Ubuntu 的 sshd 在服务未运行时（例如从 VNC 控制台操作）缺这个目录会导致 sshd -t 报错
   [[ -d /run/sshd || ! -f /etc/debian_version ]] || install -d -m 755 /run/sshd
@@ -143,6 +150,7 @@ restore_original() {
 
 # 回滚只撤销本次运行的改动：配置文件恢复成运行前的样子；状态目录是本次创建的才删除
 restore_before_run() {
+  check_drop_owner
   if [[ -f $before/drop ]]; then
     mv -f -- "$before/drop" "$DROP" || return 1
   else
@@ -152,9 +160,15 @@ restore_before_run() {
   ((HAD_STATE)) || rm -rf "$STATE"
 }
 
-rollback() {
-  restore_before_run || die "$1；自动恢复未完成，请保持当前连接并检查 sshd 和 $STATE"
-  die "$1；SSH 配置已恢复到本次运行之前，登录方式没有改变"
+rollback_ssh() {
+  restore_before_run || return 1
+  rm -rf -- "$before"
+  log_warn "已恢复本次运行前的 SSH 配置（已添加的公钥保留）"
+}
+
+commit_ssh() {
+  commit_changes
+  rm -rf -- "$before"
 }
 
 # 有登录 shell、却没有配置公钥的普通用户：关闭密码登录后他们将无法通过 SSH 登录
@@ -182,19 +196,24 @@ undo() {
 }
 
 # ---------- 应用 ----------
+# sshd -T 在不同版本上可能输出 Port 或 port；只统一指令名，保留路径等值的大小写。
+sshd_config_for() {
+  sshd -T -C "$1" | awk '{$1=tolower($1); print}'
+}
+
 root_effective_config() {
   local peer addr port context effective hostname
   read -r peer _ addr port <<<"${SSH_CONNECTION:-}"
   peer=${peer:-127.0.0.1}
   context="user=root,addr=$peer"
   if [[ -n $addr && -n $port ]]; then context+=",laddr=$addr,lport=$port"; fi
-  effective=$(sshd -T -C "$context,host=$peer") || return 1
+  effective=$(sshd_config_for "$context,host=$peer") || return 1
   # UseDNS 开启时，Match Host 使用正向地址也匹配的客户端反查名。
   if [[ -n $addr ]] && grep -qx 'usedns yes' <<<"$effective"; then
     command_exists getent || { log_error "UseDNS 已开启，缺少 getent，无法校验客户端主机名"; return 1; }
     hostname=$(getent hosts "$peer" | awk 'NR == 1 {print tolower($2)}') || hostname=''
     if [[ -n $hostname ]] && getent ahosts "$hostname" | awk -v ip="$peer" '$1 == ip {ok=1} END {exit !ok}'; then
-      sshd -T -C "$context,host=$hostname"
+      sshd_config_for "$context,host=$hostname"
       return
     fi
   fi
@@ -223,21 +242,27 @@ apply() {
   local key fp have tmp effective setting
 
   # 1. 安装公钥：按指纹去重，备注不同也不会重复添加
-  if ((${#KEYS[@]} == 0)) && [[ -z $(list_auth) ]]; then die "root 没有任何有效公钥，不能关闭密码登录"; fi
+  check_drop_owner
+  [[ ! -L $ROOT_HOME/.ssh && ! -L $AUTH && (! -e $AUTH || -f $AUTH) ]] ||
+    die "公钥路径包含符号链接或不是普通文件，请先人工核对"
+  if ((${#KEYS[@]} == 0)) && ! has_login_key; then
+    die "root 没有不带限制选项的有效公钥，不能自动关闭密码登录"
+  fi
   install -d -m 700 "$ROOT_HOME/.ssh"
-  touch "$AUTH" && chmod 600 "$AUTH"
-  [[ -s $AUTH && -n $(tail -c 1 "$AUTH") ]] && printf '\n' >>"$AUTH" # 补上文件末尾缺的换行
+  [[ -f $AUTH ]] || touch "$AUTH"
+  chmod 600 "$AUTH"
   have=$(list_auth | awk '{print $2}')
   if ((${#KEYS[@]})); then
     for key in "${KEYS[@]}"; do
       fp=$(fingerprint "$key")
       grep -qxF "$fp" <<<"$have" && continue
+      [[ ! -s $AUTH || -z $(tail -c 1 "$AUTH") ]] || printf '\n' >>"$AUTH"
       printf '%s\n' "$key" >>"$AUTH"
       have+=$'\n'$fp
     done
   fi
   if command_exists restorecon; then restorecon -R "$ROOT_HOME/.ssh" || true; fi
-  [[ -n $(list_auth) ]] || die "root 没有任何有效公钥，不能关闭密码登录"
+  has_login_key || die "未找到不带限制选项的有效公钥，已保留公钥和原登录方式"
 
   # 2. 写入配置：先记下运行前的状态（用于回滚），再写临时文件、原子替换
   install -d -m 755 /etc/ssh/sshd_config.d
@@ -249,7 +274,7 @@ apply() {
   save_original
   tmp=$before/new
   cat >"$tmp" <<EOF
-# $SIGNATURE（vps-init）；撤销：$(cmd_hint ssh --undo)
+# ${SIGNATURE}（vps-init）；撤销：vps-init.sh ssh --undo
 PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -257,26 +282,27 @@ ChallengeResponseAuthentication no
 PermitRootLogin prohibit-password
 EOF
   chmod 600 "$tmp"
+  guard_changes rollback_ssh
   mv -f "$tmp" "$DROP"
 
   # 3. 校验语法，再按「root + 当前来源地址」计算最终生效值（会套用 Match 规则），全部通过才重载
-  sshd -t || rollback "sshd 语法检查未通过"
+  sshd -t || die "sshd 语法检查未通过"
   effective=$(root_effective_config 2>&1) ||
-    rollback "无法读取 sshd 最终生效配置"
+    die "无法读取 sshd 最终生效配置"
   for setting in "pubkeyauthentication yes" "passwordauthentication no" "kbdinteractiveauthentication no"; do
-    grep -qx "$setting" <<<"$effective" || rollback "最终生效值不是「$setting」（可能被 Match 规则或更早的配置覆盖）"
+    grep -qx "$setting" <<<"$effective" || die "最终生效值不是「${setting}」（可能被 Match 规则或更早的配置覆盖）"
   done
   # OpenSSH 8.7 以前，ChallengeResponseAuthentication 会重新打开键盘交互（密码）认证
   if grep -q '^challengeresponseauthentication ' <<<"$effective"; then
     grep -qx 'challengeresponseauthentication no' <<<"$effective" ||
-      rollback "ChallengeResponseAuthentication 仍是开启状态"
+      die "ChallengeResponseAuthentication 仍是开启状态"
   fi
   grep -Eqx 'permitrootlogin (prohibit-password|without-password)' <<<"$effective" ||
-    rollback "root 仅密钥登录的策略没有生效"
-  uses_auth_file "$effective" || rollback "AuthorizedKeysFile 没有读取 $AUTH"
+    die "root 仅密钥登录的策略没有生效"
+  uses_auth_file "$effective" || die "AuthorizedKeysFile 没有读取 $AUTH"
   awk '$1 == "authenticationmethods" {for (i=2; i<=NF; i++) if ($i == "any" || $i == "publickey") ok=1} END {exit !ok}' <<<"$effective" ||
-    rollback "AuthenticationMethods 不允许单凭一把公钥登录"
-  reload_sshd || rollback "重载 sshd 失败"
+    die "AuthenticationMethods 不允许单凭一把公钥登录"
+  reload_sshd || die "重载 sshd 失败"
 }
 
 # ---------- 状态 ----------
@@ -313,7 +339,7 @@ status() {
   ui_kv "密码登录" "$(if [[ $PW == closed ]]; then ui_good 已关闭; else ui_bad 开启中; fi)"
   ui_kv "root 登录" "$ROOT"
   ui_kv "root 公钥" "$NKEYS 把"
-  ui_kv "本工具配置" "$(if [[ -f $DROP ]]; then echo "已应用（$DROP）"; else echo 未应用; fi)"
+  ui_kv "本工具配置" "$(if [[ -f $DROP ]] && grep -Fq "$SIGNATURE" "$DROP"; then echo "已应用（${DROP}）"; else echo 未应用; fi)"
 }
 
 # ---------- 交互向导 ----------
@@ -361,7 +387,7 @@ wizard() {
   if ((${#KEYS[@]})); then log_info "• 添加上面 ${#KEYS[@]} 把公钥（已存在的自动跳过）"; fi
   log_info "• 关闭所有用户的密码登录和键盘交互认证（不只是 root）"
   log_info "• root 只能用密钥登录"
-  log_info "• 配置写入 $DROP，可以随时撤销"
+  log_info "• 配置写入 ${DROP}，撤销登录策略会保留已添加的公钥"
   warn_password_users
   confirm "确认执行？" || die "已取消，没有做任何修改"
 
@@ -370,13 +396,9 @@ wizard() {
   log_ok "已启用密钥登录，密码登录已关闭"
 
   printf '\n'
-  log_warn "先别关闭这个窗口！新开一个终端，用密钥登录这台服务器试试"
-  if confirm "新窗口登录成功了吗？（回答 n 会立即撤销）"; then
-    log_ok "完成。如需撤销：$(cmd_hint ssh --undo)"
-  else
-    restore_before_run || die "自动恢复未完成，请保持当前连接并检查 sshd 和 $STATE"
-    log_warn "已恢复本次运行前的 SSH 配置。请确认公钥与客户端使用的私钥是同一对，然后再试"
-  fi
+  verify_connection "请用密钥登录。新窗口登录成功了吗？" || return 0
+  commit_ssh
+  log_ok "完成。如需撤销：$(cmd_hint ssh --undo)"
 }
 
 main() {
@@ -403,6 +425,7 @@ main() {
       fi
       warn_password_users
       apply
+      commit_ssh
       log_ok "已启用密钥登录，密码登录已关闭"
       log_warn "请保持当前连接，另开窗口确认密钥能登录后再退出"
       ;;

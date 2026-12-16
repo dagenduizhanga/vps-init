@@ -5,6 +5,7 @@
 SSH 向导会在本机 sshd 上应用后再撤销。
 """
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -59,7 +60,7 @@ def finish(child):
 
 def sshd_value(key):
     out = subprocess.run(["sshd", "-T"], capture_output=True, text=True, check=True).stdout
-    return next(line.split()[1] for line in out.splitlines() if line.startswith(key + " "))
+    return next(line.split()[1] for line in out.splitlines() if line.lower().startswith(key + " "))
 
 
 def reset_ssh(keys=()):
@@ -142,6 +143,19 @@ def test_ssh_wizard_use_existing_then_cancel():
     c.expect("已取消，没有做任何修改")
     assert finish(c) == 1
     assert not os.path.exists(DROP)
+
+
+def test_ssh_interrupted_during_verification():
+    reset_ssh([K1])
+    c = spawn("modules/ssh.sh")
+    c.expect("请选择"); c.sendline("3")
+    c.expect("确认执行"); c.sendline("y")
+    c.expect("新窗口登录成功了吗")
+    assert os.path.isfile(DROP)
+    c.sendcontrol("c")
+    assert finish(c) == 130
+    assert not os.path.exists(DROP) and not os.path.exists(SSH_STATE)
+    assert open(AUTH).read().strip() == K1
 
 
 def test_ssh_repeated_wizard_reverts_only_this_run():
@@ -227,6 +241,52 @@ def test_firewall_failed_test_reverts():
     c.expect("已撤销本次修改")
     assert finish(c) == 0
     assert ufw_state() == (False, []) and fw_state_file() is None
+
+
+def test_firewall_interrupted_during_verification():
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        reset_fw(rules=["allow 443/tcp"])
+        c = spawn("modules/firewall.sh", "--allow", "443", "8081")
+        c.expect("确认执行"); c.sendline("y")
+        c.expect("新窗口能连上吗")
+        assert ufw_state()[0]
+        c.kill(sig)
+        assert finish(c) == 128 + sig
+        assert ufw_state() == (False, ["allow 443/tcp"]) and fw_state_file() is None
+
+
+def test_firewall_interrupted_keeps_previous_run():
+    reset_fw()
+    c = spawn("modules/firewall.sh", "--allow", "443")
+    c.expect("确认执行"); c.sendline("y")
+    c.expect("新窗口能连上吗"); c.sendline("y")
+    assert finish(c) == 0
+    before = ufw_state(), fw_state_file()
+    c = spawn("modules/firewall.sh", "--allow", "8443")
+    c.expect("确认执行"); c.sendline("y")
+    c.expect("新窗口能连上吗")
+    c.sendcontrol("c")
+    assert finish(c) == 130
+    assert (ufw_state(), fw_state_file()) == before
+
+
+def test_firewall_lost_ssh_rule_during_confirmation():
+    reset_fw(rules=["allow 22/tcp"])
+    c = spawn("modules/firewall.sh", "--allow", "443")
+    c.expect("确认执行")
+    open(os.path.join(UFW_DIR, "rules"), "w").close()
+    c.sendline("y")
+    c.expect("放行策略已经变化")
+    assert finish(c) != 0
+    assert ufw_state() == (False, []) and fw_state_file() is None
+
+
+def test_firewall_scoped_profile():
+    rules = ["allow from 192.0.2.11 to any app OpenSSH"]
+    reset_fw(rules=rules)
+    c = spawn("modules/firewall.sh")
+    c.expect("请检查已有规则")
+    assert finish(c) != 0 and ufw_state() == (False, rules)
 
 
 def test_firewall_explicit_ports_and_retry_undo():

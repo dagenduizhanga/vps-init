@@ -38,7 +38,7 @@ report() {
 }
 ok() { local name=$1 rc=0; shift; "$@" >"$work/out" 2>&1 || rc=$?; report $((rc != 0)) "$name"; }
 fails() { local name=$1 rc=0; shift; "$@" >"$work/out" 2>&1 || rc=$?; report $((rc == 0)) "$name"; }
-eff() { sshd -T | awk -v k="$1" '$1 == k {print $2}'; }
+eff() { sshd -T | awk -v k="$1" 'tolower($1) == k {print $2}'; }
 is() { [[ $1 == "$2" ]]; }
 contains() { grep -qF -- "$2" <<<"$1"; }
 matches() { [[ $1 =~ $2 ]]; }
@@ -59,8 +59,20 @@ ok "缺公钥时不创建 authorized_keys" test ! -e "$AUTH"
 fails "拒绝占位符公钥" bash "$SSH" 'ssh-ed25519 AAAA... 这里替换为你的公钥'
 fails "拒绝私钥" bash "$SSH" "$(cat "$work/k1")"
 fails "拒绝明文 http 网址" bash "$SSH" http://example.com/key.pub
+fails "拒绝导入带额外命令的公钥行" bash "$SSH" "command=\"echo test\" $K1"
 command -v setpriv >/dev/null && fails "拒绝非 root 运行" setpriv --reuid=65534 --regid=65534 --clear-groups bash "$SSH" "$K1"
 ok "以上都没有做任何修改" is "$(ls "$DROP" "$STATE" 2>/dev/null)" ""
+install -d -m 700 /root/.ssh
+printf 'command="echo restricted" %s\n' "$K1" >"$AUTH"
+fails "只有受限公钥时不自动关闭密码登录" bash "$SSH" --use-existing
+ok "没有接管受限登录配置" test ! -e "$DROP"
+ok "存在普通登录密钥时保留受限密钥" bash "$SSH" "$K2"
+ok "原密钥保留" grep -q '^command=' "$AUTH"
+clean
+ln -s "$work/key-target" "$AUTH"
+fails "拒绝向公钥文件的符号链接写入" bash "$SSH" "$K1"
+ok "链接目标未创建" test ! -e "$work/key-target"
+clean
 
 echo "应用与撤销"
 ok "添加公钥并关闭密码登录" bash "$SSH" "$K1"
