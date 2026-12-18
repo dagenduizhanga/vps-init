@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SSH 密钥登录：为 root 安装公钥并关闭密码登录。支持交互向导、命令参数和撤销。
+# SSH 密钥登录：为 root 安装公钥并关闭密码登录。支持交互向导、命令参数、只读预览和撤销。
 set -Eeuo pipefail
 MODULE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/common.sh
@@ -14,6 +14,11 @@ STATE=/var/lib/vps-init/ssh
 BACKUP=$STATE/00-key-only.conf.backup
 MARKER=$STATE/original-existed
 KEYS=()
+KEY_FPS=()
+KEY_LINES=()
+before=''
+HAD_STATE=0
+DROP_WRITTEN=0
 
 usage() {
   cat <<EOF
@@ -24,6 +29,7 @@ usage() {
   gh:<用户名>         导入 github.com/<用户名>.keys 上的全部公钥
   https://…           从网址获取公钥
   --use-existing      使用 root 已有的公钥关闭密码登录，无需交互
+  --check             预览本机 SSH 状态与就绪情况（只读，不修改配置）
   --undo              撤销：恢复原来的登录方式（已添加的公钥保留）
   status              查看 SSH 登录状态
 EOF
@@ -48,23 +54,42 @@ print_keys() {
   }'
 }
 
+fetch_url() {
+  local url=$1
+  local -a curl_opts=(-q --proto '=https' -gfsSL --connect-timeout 8 --max-time 20 --max-filesize 262144 --retry 2 --retry-delay 1)
+  if command_exists curl; then
+    curl "${curl_opts[@]}" "$url"
+  elif command_exists wget; then
+    wget --max-redirect=0 -qO- -T 30 -t 3 "$url"
+  else
+    log_error "未找到 curl 或 wget，无法从网络获取公钥"
+    return 1
+  fi
+}
+
 fetch() {
-  local curl_opts=(-q --proto '=https' -gfsSL --connect-timeout 8 --max-time 20 --max-filesize 262144)
+  local user body
   case $1 in
     gh:*)
-      [[ ${1#gh:} =~ ^[A-Za-z0-9-]+$ ]] || return 1
-      curl "${curl_opts[@]}" "https://github.com/${1#gh:}.keys"
+      user=${1#gh:}
+      [[ $user =~ ^[A-Za-z0-9-]+$ ]] || return 1
+      body=$(fetch_url "https://github.com/${user}.keys") || return 1
+      if [[ -z ${body//[[:space:]]/} ]]; then
+        log_error "该 GitHub 账号（${user}）下没有公开的 SSH 公钥"
+        return 2
+      fi
+      printf '%s\n' "$body"
       ;;
-    https://*) curl "${curl_opts[@]}" "$1" ;;
+    https://*) fetch_url "$1" ;;
     http://*) log_error "为避免公钥在传输中被篡改，网址必须使用 HTTPS"; return 1 ;;
     *) printf '%s\n' "$1" ;;
   esac
 }
 
-# 校验一段文本里的公钥：全部有效才加入 KEYS
+# 校验一段文本里的公钥：每行只调用一次 ssh-keygen，同时缓存指纹和展示行
 add_keys() {
-  local line type blob
-  local -a new=()
+  local line type blob info fp
+  local -a new=() new_fps=() new_lines=()
   if [[ $1 == *"PRIVATE KEY"* ]]; then
     log_error "这是私钥！私钥只能留在你自己的设备上，这里需要的是公钥（ssh-ed25519 或 ssh-rsa 开头的一行）"
     return 1
@@ -74,21 +99,33 @@ add_keys() {
     [[ -z ${line//[[:space:]]/} || $line == \#* ]] && continue
     read -r type blob _ <<<"$line"
     [[ $type =~ ^(ssh-|ecdsa-|sk-) ]] || { log_error "请粘贴不含额外选项的 SSH 公钥"; return 1; }
-    [[ -n $(fingerprint "$line") ]] || { log_error "无效公钥：$type ${blob:0:16}…"; return 1; }
+    info=$(ssh-keygen -lf - <<<"$line" 2>/dev/null || true)
+    fp=$(awk 'NR == 1 {print $2}' <<<"$info")
+    [[ -n $fp ]] || { log_error "无效公钥：$type ${blob:0:16}…"; return 1; }
     new+=("$line")
+    new_fps+=("$fp")
+    new_lines+=("$info")
   done <<<"$1"
   ((${#new[@]})) || { log_error "没有找到公钥"; return 1; }
   KEYS+=("${new[@]}")
-  for line in "${new[@]}"; do ssh-keygen -lf - <<<"$line"; done | print_keys
+  KEY_FPS+=("${new_fps[@]}")
+  KEY_LINES+=("${new_lines[@]}")
+  printf '%s\n' "${new_lines[@]}" | print_keys
 }
 
 # ---------- sshd ----------
 sshd_version() { { ssh -V || sshd -V; } 2>&1 | grep -oE 'OpenSSH_[0-9.]+(p[0-9]+)?' | head -n 1 | tr _ ' ' || true; }
 
+check_auth_path() {
+  [[ ! -L $ROOT_HOME/.ssh && ! -L $AUTH && (! -e $AUTH || -f $AUTH) ]] ||
+    die "公钥路径包含符号链接或不是普通文件，请先人工核对"
+}
+
 precheck() {
   command_exists sshd || die "没有找到 sshd，请先安装 openssh-server"
   command_exists ssh-keygen || die "没有找到 ssh-keygen，无法校验公钥"
   check_drop_owner
+  check_auth_path
   # Debian/Ubuntu 的 sshd 在服务未运行时（例如从 VNC 控制台操作）缺这个目录会导致 sshd -t 报错
   [[ -d /run/sshd || ! -f /etc/debian_version ]] || install -d -m 755 /run/sshd
   grep -Eiq '^[[:space:]]*Include[[:space:]].*sshd_config\.d' /etc/ssh/sshd_config ||
@@ -115,7 +152,13 @@ reload_sshd() {
 check_drop_owner() {
   if [[ -e $DROP || -L $DROP ]]; then
     if [[ -L $DROP || ! -f $DROP ]] || ! grep -Fq "$SIGNATURE" "$DROP"; then
-      die "$DROP 不属于本工具；已停止，请检查该文件"
+      log_error "$DROP 不属于本工具；已停止，请检查该文件"
+      if [[ -L $DROP ]]; then
+        ui_hint "该路径是符号链接，可先运行 ls -l $DROP 核对目标后再处理"
+      else
+        ui_hint "可先运行 cat $DROP 查看内容，确认无需保留后备份或删除再重试"
+      fi
+      exit 1
     fi
   fi
 }
@@ -148,35 +191,43 @@ restore_original() {
   fi
 }
 
-# 回滚只撤销本次运行的改动：配置文件恢复成运行前的样子；状态目录是本次创建的才删除
+# 回滚只撤销本次运行的改动：仅在已写入配置时恢复 DROP 并重载；状态目录是本次创建的才删除
 restore_before_run() {
-  check_drop_owner
-  if [[ -f $before/drop ]]; then
-    mv -f -- "$before/drop" "$DROP" || return 1
-  else
-    rm -f -- "$DROP" || return 1
+  if ((DROP_WRITTEN)); then
+    check_drop_owner
+    if [[ -f $before/drop ]]; then
+      mv -f -- "$before/drop" "$DROP" || return 1
+    else
+      rm -f -- "$DROP" || return 1
+    fi
+    reload_sshd || return 1
   fi
-  reload_sshd || return 1
-  ((HAD_STATE)) || rm -rf "$STATE"
+  ((HAD_STATE)) || rm -rf -- "$STATE"
+  [[ -z ${before:-} ]] || rm -rf -- "$before"
 }
 
 rollback_ssh() {
   restore_before_run || return 1
-  rm -rf -- "$before"
   log_warn "已恢复本次运行前的 SSH 配置（已添加的公钥保留）"
 }
 
 commit_ssh() {
   commit_changes
-  rm -rf -- "$before"
+  [[ -z ${before:-} ]] || rm -rf -- "$before"
 }
 
 # 有登录 shell、却没有配置公钥的普通用户：关闭密码登录后他们将无法通过 SSH 登录
-warn_password_users() {
+password_users_list() {
   local user home users=''
   while IFS=: read -r user home; do
     [[ -s $home/.ssh/authorized_keys ]] || users+="${users:+、}$user"
   done < <(awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false|sync)$/ {print $1 ":" $6}' /etc/passwd)
+  printf '%s' "$users"
+}
+
+warn_password_users() {
+  local users
+  users=$(password_users_list)
   [[ -z $users ]] || log_warn "这些用户还没有配置公钥，之后将无法用密码通过 SSH 登录：$users"
 }
 
@@ -214,7 +265,7 @@ root_effective_config() {
     hostname=$(getent hosts "$peer" | awk 'NR == 1 {print tolower($2)}') || hostname=''
     if [[ -n $hostname ]] && getent ahosts "$hostname" | awk -v ip="$peer" '$1 == ip {ok=1} END {exit !ok}'; then
       sshd_config_for "$context,host=$hostname"
-      return
+      return $?
     fi
   fi
   printf '%s\n' "$effective"
@@ -239,12 +290,11 @@ uses_auth_file() {
 }
 
 apply() {
-  local key fp have tmp effective setting
+  local key fp have tmp effective setting i
 
   # 1. 安装公钥：按指纹去重，备注不同也不会重复添加
   check_drop_owner
-  [[ ! -L $ROOT_HOME/.ssh && ! -L $AUTH && (! -e $AUTH || -f $AUTH) ]] ||
-    die "公钥路径包含符号链接或不是普通文件，请先人工核对"
+  check_auth_path
   if ((${#KEYS[@]} == 0)) && ! has_login_key; then
     die "root 没有不带限制选项的有效公钥，不能自动关闭密码登录"
   fi
@@ -253,8 +303,9 @@ apply() {
   chmod 600 "$AUTH"
   have=$(list_auth | awk '{print $2}')
   if ((${#KEYS[@]})); then
-    for key in "${KEYS[@]}"; do
-      fp=$(fingerprint "$key")
+    for i in "${!KEYS[@]}"; do
+      key=${KEYS[i]}
+      fp=${KEY_FPS[i]:-$(fingerprint "$key")}
       grep -qxF "$fp" <<<"$have" && continue
       [[ ! -s $AUTH || -z $(tail -c 1 "$AUTH") ]] || printf '\n' >>"$AUTH"
       printf '%s\n' "$key" >>"$AUTH"
@@ -264,13 +315,14 @@ apply() {
   if command_exists restorecon; then restorecon -R "$ROOT_HOME/.ssh" || true; fi
   has_login_key || die "未找到不带限制选项的有效公钥，已保留公钥和原登录方式"
 
-  # 2. 写入配置：先记下运行前的状态（用于回滚），再写临时文件、原子替换
-  install -d -m 755 /etc/ssh/sshd_config.d
-  before=$(mktemp -d /etc/ssh/sshd_config.d/.vps-init.XXXXXX)
-  trap 'rm -rf -- "$before"' EXIT
+  # 2. 写入配置：先注册回滚保护与运行前快照，再写临时文件、原子替换
+  install -d -m 755 "${DROP%/*}"
+  before=$(mktemp -d "${DROP%/*}/.vps-init.XXXXXX")
   HAD_STATE=0
-  if [[ -f $DROP ]]; then cp -p -- "$DROP" "$before/drop"; fi
+  DROP_WRITTEN=0
   if [[ -f $STATE/managed ]]; then HAD_STATE=1; fi
+  guard_changes rollback_ssh
+  if [[ -f $DROP ]]; then cp -p -- "$DROP" "$before/drop"; fi
   save_original
   tmp=$before/new
   cat >"$tmp" <<EOF
@@ -282,7 +334,7 @@ ChallengeResponseAuthentication no
 PermitRootLogin prohibit-password
 EOF
   chmod 600 "$tmp"
-  guard_changes rollback_ssh
+  DROP_WRITTEN=1
   mv -f "$tmp" "$DROP"
 
   # 3. 校验语法，再按「root + 当前来源地址」计算最终生效值（会套用 Match 规则），全部通过才重载
@@ -305,13 +357,16 @@ EOF
   reload_sshd || die "重载 sshd 失败"
 }
 
-# ---------- 状态 ----------
+# ---------- 状态与预览 ----------
 # 读取 sshd 当前设置：PW（密码登录是否关闭）、ROOT（root 登录策略）、NKEYS（root 公钥数）
 read_facts() {
   local eff
   eff=$(root_effective_config 2>/dev/null) || return 1
-  PW=closed
-  grep -qx 'passwordauthentication no' <<<"$eff" && grep -qx 'kbdinteractiveauthentication no' <<<"$eff" || PW=open
+  if grep -qx 'passwordauthentication no' <<<"$eff" && grep -qx 'kbdinteractiveauthentication no' <<<"$eff"; then
+    PW=closed
+  else
+    PW=open
+  fi
   case $(awk '$1 == "permitrootlogin" {print $2}' <<<"$eff") in
     no) ROOT='禁止登录' ;;
     prohibit-password | without-password) ROOT='仅密钥' ;;
@@ -342,15 +397,143 @@ status() {
   ui_kv "本工具配置" "$(if [[ -f $DROP ]] && grep -Fq "$SIGNATURE" "$DROP"; then echo "已应用（${DROP}）"; else echo 未应用; fi)"
 }
 
+preview() {
+  local ver port include_text drop_text syntax_text key_text pw_users
+  local has_warn=0 drop_managed=0 total_keys=0 normal_keys=0 restricted_keys=0
+  ui_title "SSH 密钥登录预览（只读）" "仅读取本机配置，不做任何修改"
+
+  if ! command_exists sshd; then
+    ui_kv "SSH 服务" "$(ui_bad 未安装 sshd)"
+    printf '\n'
+    log_warn "结论：需先安装 openssh-server"
+    return 0
+  fi
+
+  ver=$(sshd_version)
+  port=$(detect_ssh_port 2>/dev/null || true)
+  if [[ -r /etc/ssh/sshd_config ]]; then
+    if grep -Eiq '^[[:space:]]*Include[[:space:]].*sshd_config\.d' /etc/ssh/sshd_config; then
+      include_text=$(ui_good 支持)
+    else
+      include_text=$(ui_bad '未启用（OpenSSH 8.2 以下的老系统）')
+      has_warn=1
+    fi
+  else
+    include_text='无法读取 /etc/ssh/sshd_config'
+  fi
+
+  if [[ -L $DROP || (-e $DROP && ! -f $DROP) ]]; then
+    drop_text=$(ui_bad "异常符号链接或非普通文件（${DROP}）")
+    has_warn=1
+  elif [[ -e $DROP ]]; then
+    if [[ -r $DROP ]] && grep -Fq "$SIGNATURE" "$DROP"; then
+      drop_text="$(ui_good 本工具管理)（${DROP}）"
+      drop_managed=1
+    elif [[ -r $DROP ]]; then
+      drop_text=$(ui_bad "存在第三方配置（${DROP}），需先检查或备份")
+      has_warn=1
+    else
+      drop_text="存在文件（${DROP}），无权读取"
+    fi
+  else
+    drop_text='未创建'
+  fi
+
+  ui_section "基础环境"
+  ui_kv "SSH 版本" "${ver:-未知}"
+  ui_kv "SSH 端口" "${port:-未唯一确定}"
+  ui_kv "配置目录" "$include_text"
+  ui_kv "配置文件" "$drop_text"
+
+  if ! is_root; then
+    printf '\n'
+    ui_hint "sshd -T 完整检查、root 公钥及生效登录策略需要 root 权限"
+    return 0
+  fi
+
+  if ! command_exists ssh-keygen; then
+    log_warn "未找到 ssh-keygen，无法校验公钥"
+    has_warn=1
+  fi
+
+  if [[ -d /run/sshd || ! -f /etc/debian_version ]]; then
+    if sshd -t >/dev/null 2>&1; then
+      syntax_text=$(ui_good 通过)
+    else
+      syntax_text=$(ui_bad '未通过（请先修复 sshd 配置）')
+      has_warn=1
+    fi
+  else
+    syntax_text='缺少 /run/sshd（运行向导时会自动创建）'
+  fi
+  ui_kv "语法检查" "$syntax_text"
+
+  ui_section "当前策略与公钥"
+  if read_facts; then
+    ui_kv "密码登录" "$(if [[ $PW == closed ]]; then ui_good 已关闭; else ui_bad 开启中; fi)"
+    ui_kv "root 登录" "$ROOT"
+  else
+    ui_kv "生效策略" "$(ui_bad 无法读取 sshd -T)"
+    has_warn=1
+  fi
+
+  if [[ -L $ROOT_HOME/.ssh || -L $AUTH || (-e $AUTH && ! -f $AUTH) ]]; then
+    key_text=$(ui_bad '公钥路径包含符号链接或不是普通文件，需先核对')
+    has_warn=1
+  else
+    if [[ -f $AUTH ]]; then
+      total_keys=$(list_auth | grep -c . || true)
+      if [[ -s $AUTH ]]; then
+        normal_keys=$(awk '$1 ~ /^(ssh-|ecdsa-|sk-)/ {print}' "$AUTH" | ssh-keygen -lf - 2>/dev/null | grep -c . || true)
+      fi
+      if ((total_keys > normal_keys)); then
+        restricted_keys=$((total_keys - normal_keys))
+      fi
+    fi
+    if ((normal_keys > 0 && restricted_keys > 0)); then
+      key_text="共 ${total_keys} 把（可用普通公钥 ${normal_keys} 把，带限制选项 ${restricted_keys} 把）"
+    elif ((normal_keys > 0)); then
+      key_text="可用普通公钥 ${normal_keys} 把"
+    elif ((restricted_keys > 0)); then
+      key_text="$(ui_bad "仅 ${restricted_keys} 把带限制选项公钥")（不能直接用于登录）"
+    else
+      key_text='无'
+    fi
+  fi
+  ui_kv "root 公钥" "$key_text"
+
+  pw_users=$(password_users_list)
+  ui_kv "无公钥用户" "${pw_users:-无}"
+  if [[ -n $pw_users && ${PW:-open} != closed ]]; then
+    ui_hint "关闭密码登录后，这些普通用户将无法用密码通过 SSH 登录：$pw_users"
+  fi
+
+  printf '\n'
+  if ((has_warn)); then
+    log_warn "结论：需先处理上述警告"
+  elif [[ ${PW:-open} == closed ]] && ((drop_managed || normal_keys > 0)); then
+    log_ok "结论：已开启仅密钥登录，无需重复配置"
+  elif ((normal_keys > 0)); then
+    log_ok "结论：已就绪，可运行 ssh 向导（或使用 --use-existing 复用已有公钥）"
+  else
+    log_ok "结论：已就绪，可运行 ssh 向导（请准备好至少一把公钥）"
+  fi
+}
+
 # ---------- 交互向导 ----------
 wizard() {
-  local existing choice src user
+  local existing choice src user rc ssh_port pw_hint='' test_ip test_port test_cmd
   ui_title "SSH 密钥登录" "为 root 安装公钥并关闭密码登录。确认之前不会做任何修改。"
 
   ui_step 1 4 "检查环境"
   precheck
   detect_os
-  log_ok "$OS_NAME · $(sshd_version)"
+  ssh_port=$(detect_ssh_port 2>/dev/null || true)
+  if read_facts 2>/dev/null; then
+    if [[ $PW == closed ]]; then pw_hint=' · 密码登录已关闭'; else pw_hint=' · 密码登录开启中'; fi
+  fi
+  log_ok "$OS_NAME · $(sshd_version)${ssh_port:+ · 端口 ${ssh_port}}${pw_hint}"
+  ui_hint "关闭密码登录会对本机所有用户生效，不只是 root"
   existing=$(list_auth)
   if [[ -n $existing ]]; then
     log_info "root 已有 $(grep -c . <<<"$existing") 把公钥："
@@ -370,7 +553,14 @@ wizard() {
       2)
         user=$(ask "GitHub 用户名：")
         user=${user//[[:space:]]/}
-        src=$(fetch "gh:$user") || { log_error "获取失败：请检查用户名和网络"; continue; }
+        rc=0
+        src=$(fetch "gh:$user") || rc=$?
+        if ((rc == 2)); then
+          continue
+        elif ((rc != 0)); then
+          log_error "获取失败：请检查用户名和网络"
+          continue
+        fi
         log_warn "将导入 $user 账号上的全部公钥，每一把都能以 root 登录"
         ;;
       3)
@@ -395,7 +585,16 @@ wizard() {
   apply
   log_ok "已启用密钥登录，密码登录已关闭"
 
+  test_ip=$(detect_primary_ip)
+  test_ip=${test_ip:-<服务器IP>}
+  test_port=$(detect_ssh_port 2>/dev/null || true)
+  if [[ -n $test_port && $test_port != 22 ]]; then
+    test_cmd="ssh -p ${test_port} root@${test_ip}"
+  else
+    test_cmd="ssh root@${test_ip}"
+  fi
   printf '\n'
+  log_info "测试命令参考：${test_cmd}"
   verify_connection "请用密钥登录。新窗口登录成功了吗？" || return 0
   commit_ssh
   log_ok "完成。如需撤销：$(cmd_hint ssh --undo)"
@@ -404,6 +603,11 @@ wizard() {
 main() {
   case ${1-} in
     -h | --help) usage; return 0 ;;
+    --check | --dry-run)
+      (($# == 1)) || die "用法：ssh.sh --check"
+      preview
+      return 0
+      ;;
     status) status; return 0 ;;
     summary) summary; return 0 ;;
   esac

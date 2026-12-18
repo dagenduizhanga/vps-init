@@ -4,9 +4,9 @@ set -Eeuo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-mkdir -p "$work"/{tmp,bin,src/lib,src/modules}
+mkdir -p "$work"/{tmp,bin,src/lib,src/modules,standalone}
 export TMPDIR=$work/tmp ARCHIVE=$work/complete.tgz RAN=$work/ran
-for cmd in bash mktemp tar gzip rm cp; do ln -s "$(command -v "$cmd")" "$work/bin/$cmd"; done
+for cmd in bash mktemp tar gzip rm cp dirname cat; do ln -s "$(command -v "$cmd")" "$work/bin/$cmd"; done
 
 cat >"$work/src/vps-init.sh" <<'EOF'
 printf '%s\n' "$VPS_INIT_REF" "$@" >"$RAN"
@@ -18,18 +18,28 @@ tar -czf "$ARCHIVE" -C "$work" src
 
 cat >"$work/bin/wget" <<'EOF'
 #!/bin/sh
+out='' url=''
 while [ "$#" -gt 0 ]; do
   case $1 in
     -o|-O) out=$2; shift ;;
-    https://codeload.github.com/dagenduizhanga/vps-init/tar.gz/*) url=$1 ;;
+    -qO-|-O-) out='-' ;;
+    https://codeload.github.com/dagenduizhanga/vps-init/tar.gz/*|https://raw.githubusercontent.com/dagenduizhanga/vps-init/*/install.sh) url=$1 ;;
   esac
   shift
 done
+case $url in
+  */install.sh)
+    [ "$out" = '-' ] || exit 3
+    cat "$ROOT_INSTALL"
+    exit "${DOWNLOAD_RC:-0}"
+    ;;
+esac
 [ "${url##*/}" = "${VPS_INIT_REF##*/}" ] || exit 2
 cp "$ARCHIVE" "$out" || exit 3
 exit "${DOWNLOAD_RC:-0}"
 EOF
 chmod +x "$work/bin/wget"
+cp "$ROOT/ssh-key-only.sh" "$work/standalone/ssh-key-only.sh"
 boot() { PATH=$work/bin bash "$ROOT/install.sh" "$@"; }
 reject() {
   if boot status >/dev/null 2>&1 || [[ -f $RAN ]]; then echo "不应执行：$1" >&2; exit 1; fi
@@ -39,6 +49,10 @@ reject() {
 boot status
 [[ $(cat "$RAN") == $'main\nstatus' ]]
 echo '  ✓ 仅有 wget 时可启动，默认使用 main'
+rm -f "$RAN"
+ROOT_INSTALL=$ROOT/install.sh PATH=$work/bin bash "$work/standalone/ssh-key-only.sh" 'ssh-ed25519 AAAA'
+[[ $(cat "$RAN") == $'main\nssh\nssh-ed25519 AAAA' ]]
+echo '  ✓ 仅有 wget 时 ssh-key-only.sh 可回退 wget 启动'
 mv "$work/bin/wget" "$work/bin/curl"
 VPS_INIT_REF=feature/check boot ssh '一行 带 空格'
 [[ $(cat "$RAN") == $'feature/check\nssh\n一行 带 空格' ]]

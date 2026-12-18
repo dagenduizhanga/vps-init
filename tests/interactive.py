@@ -158,6 +158,19 @@ def test_ssh_interrupted_during_verification():
     assert open(AUTH).read().strip() == K1
 
 
+def test_ssh_sigterm_during_verification():
+    reset_ssh([K1])
+    c = spawn("modules/ssh.sh")
+    c.expect("请选择"); c.sendline("3")
+    c.expect("确认执行"); c.sendline("y")
+    c.expect("新窗口登录成功了吗")
+    assert os.path.isfile(DROP)
+    c.kill(signal.SIGTERM)
+    assert finish(c) == 128 + signal.SIGTERM
+    assert not os.path.exists(DROP) and not os.path.exists(SSH_STATE)
+    assert open(AUTH).read().strip() == K1
+
+
 def test_ssh_repeated_wizard_reverts_only_this_run():
     reset_ssh([K1])
     subprocess.run(["bash", "modules/ssh.sh", "--use-existing"], cwd=ROOT, env=ENV,
@@ -188,6 +201,15 @@ def test_menu_returns_after_cancel():
     c.expect("请选择 \\[0-5\\]"); c.sendline("5")
     c.expect("自动校时"); c.expect("root 公钥"); c.expect("防火墙")
     c.expect("按回车返回菜单"); c.sendline("")
+    c.expect("请选择 \\[0-5\\]"); c.sendline("0")
+    assert finish(c) == 0
+
+
+def test_menu_invalid_input_shows_hint():
+    reset_ssh(); reset_fw()
+    c = spawn("vps-init.sh")
+    c.expect("请选择 \\[0-5\\]"); c.sendline("9")
+    c.expect("请输入 0 到 5 之间的数字")
     c.expect("请选择 \\[0-5\\]"); c.sendline("0")
     assert finish(c) == 0
 
@@ -238,6 +260,18 @@ def test_firewall_failed_test_reverts():
     c.expect("要一并放行哪些"); c.sendline("")
     c.expect("确认执行"); c.sendline("y")
     c.expect("新窗口能连上吗"); c.sendline("n")
+    c.expect("已撤销本次修改")
+    assert finish(c) == 0
+    assert ufw_state() == (False, []) and fw_state_file() is None
+
+
+def test_firewall_timeout_auto_reverts():
+    reset_fw()
+    c = spawn("modules/firewall.sh", "--allow", "443", env=dict(ENV, VPS_INIT_VERIFY_TIMEOUT="1"))
+    c.expect("确认执行"); c.sendline("y")
+    c.expect("1 秒内未确认将自动撤销")
+    c.expect("新窗口能连上吗")
+    c.expect("等待超时（1 秒），正在自动撤销本次配置")
     c.expect("已撤销本次修改")
     assert finish(c) == 0
     assert ufw_state() == (False, []) and fw_state_file() is None

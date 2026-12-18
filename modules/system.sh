@@ -9,7 +9,9 @@ DEFAULT_TZ=Asia/Singapore
 TOOLS=(curl wget git vim htop unzip)
 MISSING=()
 APT_REFRESHED=0
+APT_CACHE_SKIPPED=0
 APT_OPTS=(-o DPkg::Lock::Timeout=60 -o Acquire::Retries=2)
+TD_LOADED=0 TD_TZ='' TD_NTP='' TD_SYNC=''
 
 usage() {
   cat <<EOF
@@ -27,32 +29,104 @@ EOF
 pkg_manager() {
   local m
   for m in apt-get dnf yum apk; do
-    if command_exists "$m"; then echo "${m%-get}"; return; fi
+    if command_exists "$m"; then echo "${m%-get}"; return 0; fi
   done
   echo none
 }
 
+apt_cache_fresh() {
+  local lists_dir=${APT_LISTS_DIR:-/var/lib/apt/lists}
+  [[ -d $lists_dir ]] || return 1
+  local now newest=0 mtime f
+  now=$(date +%s)
+  for f in "$lists_dir"/*_Packages* "$lists_dir"/*_InRelease "$lists_dir"/*_Release; do
+    [[ -f $f ]] || continue
+    mtime=$(stat -c %Y "$f" 2>/dev/null) || continue
+    [[ $mtime =~ ^[0-9]+$ ]] || continue
+    ((mtime > newest)) && newest=$mtime
+  done
+  ((newest > 0 && now - newest < 600)) || return 1
+  for f in "${APT_SOURCES_LIST:-/etc/apt/sources.list}" "${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"/*; do
+    [[ -f $f ]] || continue
+    mtime=$(stat -c %Y "$f" 2>/dev/null) || return 1
+    [[ $mtime =~ ^[0-9]+$ ]] || return 1
+    ((mtime <= newest)) || return 1
+  done
+  return 0
+}
+
 pkg_install() {
+  local -a pkgs=("$@")
   case $PM in
-    apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${APT_OPTS[@]}" "$@" ;;
-    dnf) dnf install -y -q "$@" ;;
+    apt)
+      if [[ ! -f /etc/ssl/certs/ca-certificates.crt ]]; then
+        local p has_net=0 has_ca=0
+        for p in "${pkgs[@]}"; do
+          case $p in
+            curl | wget | git) has_net=1 ;;
+            ca-certificates) has_ca=1 ;;
+          esac
+        done
+        ((has_net && !has_ca)) && pkgs+=(ca-certificates)
+      fi
+      if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+        -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 "${APT_OPTS[@]}" "${pkgs[@]}"; then
+        if ((APT_CACHE_SKIPPED)); then
+          APT_REFRESHED=0
+          APT_CACHE_SKIPPED=0
+          pkg_refresh --force
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 "${APT_OPTS[@]}" "${pkgs[@]}"
+        else
+          return 1
+        fi
+      fi
+      ;;
+    dnf) dnf install -y -q --setopt=install_weak_deps=False "$@" ;;
     yum) yum install -y -q "$@" ;;
     apk) apk add -q "$@" ;;
     *) echo "不支持的包管理器" >&2; return 1 ;;
   esac
 }
 
-# APT 安装前刷新一次软件源；失败也继续，用本地缓存尝试安装
+# APT 安装前刷新一次软件源；本地索引 10 分钟内有效且源配置未更新时跳过，失败时自动强制刷新重试
 pkg_refresh() {
-  [[ $PM == apt ]] && ((APT_REFRESHED == 0)) || return 0
+  local force=0
+  [[ ${1:-} == --force ]] && force=1
+  [[ $PM == apt ]] || return 0
+  if ((!force)) && ((APT_REFRESHED)); then
+    return 0
+  fi
+  if ((!force)) && apt_cache_fresh; then
+    APT_REFRESHED=1
+    APT_CACHE_SKIPPED=1
+    return 0
+  fi
+  APT_CACHE_SKIPPED=0
   run_task "刷新软件源" apt-get update -q -o Acquire::Retries=2 || log_warn "软件源刷新失败，继续尝试安装"
   APT_REFRESHED=1
 }
 
 # ---------- 时区与校时 ----------
+read_timedatectl() {
+  ((TD_LOADED == 0)) || return 0
+  TD_TZ='' TD_NTP='' TD_SYNC=''
+  TD_LOADED=1
+  command_exists timedatectl || return 0
+  local key val
+  while IFS='=' read -r key val; do
+    case $key in
+      Timezone) TD_TZ=$val ;;
+      NTP) TD_NTP=$val ;;
+      NTPSynchronized) TD_SYNC=$val ;;
+    esac
+  done < <(timedatectl show -p Timezone -p NTP -p NTPSynchronized 2>/dev/null || true)
+}
+
 current_tz() {
   local tz=''
-  command_exists timedatectl && tz=$(timedatectl show -p Timezone --value 2>/dev/null || true)
+  read_timedatectl
+  tz=$TD_TZ
   [[ -n $tz ]] || tz=$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p' || true)
   printf '%s' "${tz:-未知}"
 }
@@ -84,6 +158,7 @@ set_timezone() {
     ln -snf "/usr/share/zoneinfo/$zone" /etc/localtime
     [[ ! -f /etc/timezone ]] || echo "$zone" >/etc/timezone
   fi
+  TD_LOADED=0
   [[ /etc/localtime -ef /usr/share/zoneinfo/$zone || $(current_tz) == "$zone" ]] ||
     die "时区设置后校验未通过，请检查 /etc/localtime"
   log_ok "时区已设置为 ${zone}（原来是 ${current}）"
@@ -105,9 +180,15 @@ clock_active() {
 
 start_chrony() {
   if [[ $1 == systemd ]]; then
-    systemctl enable --now chrony 2>/dev/null || systemctl enable --now chronyd 2>/dev/null
+    local err1='' err2=''
+    err1=$(systemctl enable --now chrony 2>&1) && return 0
+    err2=$(systemctl enable --now chronyd 2>&1) && return 0
+    log_error "无法启动 Chrony 服务："
+    [[ -z $err1 ]] || printf '      chrony: %s\n' "$err1" >&2
+    [[ -z $err2 ]] || printf '      chronyd: %s\n' "$err2" >&2
+    return 1
   elif [[ $1 == openrc ]]; then
-    rc-update add chronyd default >/dev/null 2>&1 && rc-service chronyd start
+    rc-update add chronyd default >/dev/null && rc-service chronyd start
   else
     return 1
   fi
@@ -124,6 +205,7 @@ enable_time_sync() {
   if ! command_exists chronyd; then
     if [[ $manager == systemd ]] && command_exists timedatectl && timedatectl set-ntp true 2>/dev/null &&
       [[ $(timedatectl show -p NTP --value 2>/dev/null) == yes ]]; then
+      TD_LOADED=0
       log_ok "已通过系统服务开启自动校时"
       return 0
     fi
@@ -131,15 +213,17 @@ enable_time_sync() {
     run_task "安装 Chrony" pkg_install chrony || return 1
   fi
   start_chrony "$manager" || return 1
+  TD_LOADED=0
   log_ok "自动校时已开启（Chrony）"
 }
 
 time_sync_text() {
   local manager
   manager=$(clock_manager)
-  if command_exists timedatectl && [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]]; then
+  read_timedatectl
+  if [[ $TD_SYNC == yes ]]; then
     ui_good 已同步
-  elif command_exists timedatectl && [[ $(timedatectl show -p NTP --value 2>/dev/null) == yes ]]; then
+  elif [[ $TD_NTP == yes ]]; then
     printf '已开启，等待首次同步'
   elif command_exists chronyc && chronyc tracking >/dev/null 2>&1; then
     ui_good 'Chrony 运行中'
@@ -186,7 +270,7 @@ install_tools() {
 
 # ---------- 命令 ----------
 preview() {
-  local zone=${1:-$DEFAULT_TZ} manager current
+  local zone=${1:-$DEFAULT_TZ} manager current changes=0
   check_tz "$zone"
   detect_os
   current=$(current_tz)
@@ -194,18 +278,45 @@ preview() {
   find_missing_tools
   ui_title "初始化预览（只读）" "$OS_NAME · 包管理器 $PM"
   [[ $PM != none ]] || log_warn "未找到支持的包管理器，无法自动安装软件"
-  if [[ $current == "$zone" ]]; then ui_kv "时区" "$zone · 无需修改"
-  else ui_kv "时区" "$current → $zone"; fi
-  [[ -d /usr/share/zoneinfo ]] || log_info "需要安装 tzdata 才能校验并设置时区"
-  if [[ $manager == none ]]; then ui_kv "自动校时" "无 systemd / OpenRC，跳过"
-  elif clock_active "$manager"; then ui_kv "自动校时" "服务已运行，无需修改"
-  else ui_kv "自动校时" "启用校时服务，必要时安装 Chrony"; fi
-  if ((${#MISSING[@]})); then ui_kv "缺少工具" "${MISSING[*]}"
-  else ui_kv "常用工具" "已齐全"; fi
+  if [[ $current == "$zone" ]]; then
+    ui_kv "时区" "$zone · 无需修改"
+  else
+    ui_kv "时区" "$current → $zone"
+    changes=$((changes + 1))
+  fi
+  if [[ ! -d /usr/share/zoneinfo ]]; then
+    log_info "需要安装 tzdata 才能校验并设置时区"
+    [[ $current != "$zone" ]] || changes=$((changes + 1))
+  fi
+  if [[ $manager == none ]]; then
+    ui_kv "自动校时" "无 systemd / OpenRC，跳过"
+  elif clock_active "$manager"; then
+    ui_kv "自动校时" "服务已运行，无需修改"
+  else
+    ui_kv "自动校时" "启用校时服务，必要时安装 Chrony"
+    changes=$((changes + 1))
+  fi
+  if ((${#MISSING[@]})); then
+    ui_kv "缺少工具" "${MISSING[*]}"
+    changes=$((changes + 1))
+  else
+    ui_kv "常用工具" "已齐全"
+  fi
+  printf '\n'
+  if ((changes == 0)); then
+    log_ok "全部项已就绪，无需修改"
+  else
+    log_info "预计执行 ${changes} 项配置"
+    if [[ $zone == "$DEFAULT_TZ" ]]; then
+      ui_hint "执行初始化：$(cmd_hint system)"
+    else
+      ui_hint "执行初始化：$(cmd_hint system "$zone")"
+    fi
+  fi
 }
 
 initialize() {
-  local zone=${1:-$DEFAULT_TZ} pending=''
+  local zone=${1:-$DEFAULT_TZ} pending='' start_sec=$SECONDS elapsed
   require_root
   check_tz "$zone"
   lock_module system
@@ -221,12 +332,13 @@ initialize() {
   ui_step 3 3 "常用工具"
   install_tools || pending+="${pending:+、}常用工具"
 
+  elapsed=$((SECONDS - start_sec))
   printf '\n'
   if [[ -n $pending ]]; then
     log_warn "初始化部分完成，待处理：${pending}。检查 $VPS_INIT_LOG 后可重新运行"
     return 3
   fi
-  log_ok "初始化完成 · 时区 $(current_tz) · 校时 $(time_sync_text)"
+  log_ok "初始化完成（耗时 ${elapsed}s）· 时区 $(current_tz) · 校时 $(time_sync_text)"
 }
 
 update_system() {
@@ -266,22 +378,60 @@ uptime_text() {
   printf '%d 天 %d 小时 %d 分' $((seconds / 86400)) $((seconds % 86400 / 3600)) $((seconds % 3600 / 60))
 }
 
-primary_ip() {
-  command_exists ip || return 1
-  { ip -4 route get 1.1.1.1 2>/dev/null || ip -6 route get 2606:4700:4700::1111 2>/dev/null; } |
-    awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}'
+cpu_cores() {
+  if command_exists nproc; then
+    nproc 2>/dev/null || true
+  elif [[ -r /proc/cpuinfo ]]; then
+    awk '/^processor[[:space:]]*:/ {n++} END {if (n > 0) print n}' /proc/cpuinfo
+  fi
+}
+
+mem_text() {
+  awk '
+    /^MemTotal:/ {t = $2}
+    /^MemAvailable:/ {a = $2; has_avail = 1}
+    /^MemFree:/ {f = $2}
+    /^Buffers:/ {b = $2}
+    /^Cached:/ {c = $2}
+    END {
+      if (t <= 0) { print "未知"; exit }
+      if (!has_avail) a = f + b + c
+      if (a > t) a = t
+      printf "已用 %.1fG / 共 %.1fG", (t - a) / 1048576, t / 1048576
+    }
+  ' /proc/meminfo
+}
+
+swap_text() {
+  awk '
+    /^SwapTotal:/ {st = $2}
+    /^SwapFree:/ {sf = $2}
+    END {
+      if (st <= 0) { print "未启用"; exit }
+      used = st - sf
+      if (used < 0) used = 0
+      if (st >= 1048576) printf "已用 %.1fG / 共 %.1fG", used / 1048576, st / 1048576
+      else printf "已用 %dM / 共 %dM", used / 1024, st / 1024
+    }
+  ' /proc/meminfo
 }
 
 status() {
+  local cores=''
   detect_os
+  cores=$(cpu_cores)
   ui_title "系统"
   ui_kv "主机名" "${HOSTNAME:-未知}"
   ui_kv "系统" "$OS_NAME · $(uname -m)"
   ui_kv "内核" "$(uname -r)"
-  ui_kv "IP 地址" "$(primary_ip 2>/dev/null || true)"
+  [[ -z $cores ]] || ui_kv "CPU" "${cores} 核"
+  ui_kv "IP 地址" "$(detect_primary_ip)"
   [[ ! -r /proc/uptime ]] || ui_kv "运行时间" "$(uptime_text)"
   [[ ! -r /proc/loadavg ]] || ui_kv "负载" "$(cut -d' ' -f1-3 /proc/loadavg)"
-  [[ ! -r /proc/meminfo ]] || ui_kv "内存" "$(awk '/^MemTotal/ {t = $2} /^MemAvailable/ {a = $2} END {printf "已用 %.1fG / 共 %.1fG", (t - a) / 1048576, t / 1048576}' /proc/meminfo)"
+  if [[ -r /proc/meminfo ]]; then
+    ui_kv "内存" "$(mem_text)"
+    ui_kv "Swap" "$(swap_text)"
+  fi
   ui_kv "磁盘 /" "$(df -hP / | awk 'NR == 2 {print "已用 " $3 " / 共 " $2 "（" $5 "）"}')"
   ui_kv "时区" "$(current_tz)"
   ui_kv "自动校时" "$(time_sync_text)"
