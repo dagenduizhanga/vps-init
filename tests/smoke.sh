@@ -395,7 +395,7 @@ check "UFW 识别端口范围与逗号列表并拒绝扩为全局放行" firewal
 
 # shellcheck disable=SC2317,SC2329,SC2034
 firewall_ufw_all_port_scoped_and_state_change() (
-  local work rc=0 mode
+  local work rc=0 case_mode=''
   work=$(mktemp -d) || return 1
   trap 'rm -rf -- "$work"' EXIT
   # shellcheck source=modules/firewall.sh
@@ -408,7 +408,7 @@ firewall_ufw_all_port_scoped_and_state_change() (
   unset SSH_CONNECTION
 
   ufw() {
-    case "$mode:$*" in
+    case "$case_mode:$*" in
       'active_any:status')
         cat <<'EOF'
 Status: active
@@ -443,7 +443,7 @@ EOF
     esac
   }
 
-  for mode in active_any active_iface inactive_from inactive_iface; do
+  for case_mode in active_any active_iface inactive_from inactive_iface; do
     PROBE_VALID=0
     read_firewall || return 1
     rc=0
@@ -452,7 +452,7 @@ EOF
   done
 
   # 写入前 UFW 状态从已启用翻转为未启用时，add_rule 必须中止且不改变 ACTIVE
-  mode=flipped_inactive
+  case_mode=flipped_inactive
   ACTIVE=1
   rc=0
   add_rule 443/tcp 2>/dev/null || rc=$?
