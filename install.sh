@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 
 ((BASH_VERSINFO[0] >= 4)) || { echo "需要 Bash 4 或更高版本" >&2; exit 1; }
-for cmd in tar mktemp; do
+for cmd in tar gzip mktemp; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "缺少 ${cmd}，请先安装" >&2; exit 1; }
 done
 
@@ -26,16 +26,30 @@ trap 'exit 143' TERM
 archive=$tmp_dir/source.tar.gz
 download() {
   if command -v curl >/dev/null 2>&1; then
-    curl -q --proto '=https' --tlsv1.2 -fsSL --retry 2 --connect-timeout 10 --max-time 120 -o "$archive" "$url"
+    curl -q --proto '=https' --tlsv1.2 -fsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 120 -o "$archive" "$url"
   elif command -v wget >/dev/null 2>&1; then
     wget --max-redirect=0 -T 30 -t 3 -O "$archive" "$url"
   else
     echo "请先安装 curl 或 GNU Wget" >&2; exit 1
   fi
 }
-download || { echo "下载 vps-init（${VPS_INIT_REF}）失败，请检查网络" >&2; exit 1; }
-tar -xzf "$archive" -C "$tmp_dir" --strip-components 1 ||
-  { echo "源码包解压失败，请检查下载内容和 tar、gzip" >&2; exit 1; }
+
+if [[ -t 2 ]]; then
+  printf '  正在下载 vps-init（%s）…' "$VPS_INIT_REF" >&2
+fi
+rc=0
+download || rc=$?
+if ((rc != 0)); then
+  if [[ -t 2 ]]; then printf '\r\e[K' >&2; fi
+  echo "下载 vps-init（${VPS_INIT_REF}）失败，请检查网络" >&2
+  exit 1
+fi
+tar -xzf "$archive" -C "$tmp_dir" --strip-components 1 || rc=$?
+if [[ -t 2 ]]; then printf '\r\e[K' >&2; fi
+if ((rc != 0)); then
+  echo "源码包解压失败，请检查下载内容和 tar、gzip" >&2
+  exit 1
+fi
 for file in vps-init.sh lib/common.sh modules/{system,ssh,firewall}.sh; do
   [[ -s $tmp_dir/$file ]] || { echo "源码包不完整：缺少 $file" >&2; exit 1; }
 done

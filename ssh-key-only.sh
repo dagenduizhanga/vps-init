@@ -6,8 +6,16 @@ dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ -f $dir/modules/ssh.sh ]]; then
   exec bash "$dir/modules/ssh.sh" "$@"
 fi
-installer=$(curl -q --proto '=https' --tlsv1.2 -gfsSL --connect-timeout 10 --max-time 60 \
-  "https://raw.githubusercontent.com/dagenduizhanga/vps-init/${VPS_INIT_REF:-main}/install.sh") ||
-  { echo "下载 vps-init 失败，请检查网络" >&2; exit 1; }
+url="https://raw.githubusercontent.com/dagenduizhanga/vps-init/${VPS_INIT_REF:-main}/install.sh"
+if command -v curl >/dev/null 2>&1; then
+  installer=$(curl -q --proto '=https' --tlsv1.2 -gfsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 60 "$url") ||
+    { echo "下载 vps-init 失败，请检查网络" >&2; exit 1; }
+elif command -v wget >/dev/null 2>&1; then
+  installer=$(wget --max-redirect=0 -qO- -T 30 -t 3 "$url") ||
+    { echo "下载 vps-init 失败，请检查网络" >&2; exit 1; }
+else
+  echo "请先安装 curl 或 GNU Wget" >&2
+  exit 1
+fi
 [[ -n $installer ]] || { echo "下载的启动器为空" >&2; exit 1; }
 exec bash -c "$installer" install.sh ssh "$@"

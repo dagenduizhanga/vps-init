@@ -13,22 +13,23 @@ bash <(curl -fsSL https://raw.githubusercontent.com/dagenduizhanga/vps-init/main
 ```
 
 ```text
-  vps-init v0.6.0
+  vps-init v0.7.0
   ──────────────────────────────────────────────
   主机        vps-sg-1 · Debian GNU/Linux 12 (bookworm)
   SSH         密码登录开启中 · root 允许密码 · 0 把公钥
   防火墙      UFW · 未启用
   时间        Etc/UTC · 自动校时 已同步
+  建议        新机推荐顺序：1 系统初始化 → 2 SSH 密钥登录 → 3 防火墙
   ──────────────────────────────────────────────
-  1  系统初始化      时区、自动校时、常用工具
-  2  SSH 密钥登录    安装公钥，关闭密码登录
-  3  防火墙          放行 SSH 后启用防火墙
-  4  系统更新        升级全部软件包
-  5  详细状态
+  1  系统初始化      时区(默认 Asia/Singapore)、自动校时、常用工具  [自动]
+  2  SSH 密钥登录    安装公钥，关闭所有用户密码登录  [需验证]
+  3  防火墙          放行 SSH 后启用，可选业务端口  [需验证]
+  4  系统更新        升级全部软件包  [需确认]
+  5  详细状态        查看硬件、网络、SSH 与防火墙详情
   0  退出
 ```
 
-只做基础初始化，选 **1** 即可。默认时区为 `Asia/Singapore`，不会改 SSH、防火墙或升级整个系统。已有服务的机器，建议先做只读预览，无需 root。
+只做基础初始化，选 **1** 即可。默认时区为 `Asia/Singapore`，不会改 SSH、防火墙或升级整个系统。已有服务的机器，建议先做只读预览（`system`、`ssh`、`firewall` 均支持 `--check`，无需 root）：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/dagenduizhanga/vps-init/main/install.sh) system --check
@@ -40,7 +41,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/dagenduizhanga/vps-init/main
 bash <(wget -qO- https://raw.githubusercontent.com/dagenduizhanga/vps-init/main/install.sh)
 ```
 
-**改 SSH 或防火墙前，请保留当前连接，并确认能使用云厂商控制台。** 向导应用后，请另开终端测试登录，在 3 分钟内回到原窗口输入 `y`。拒绝、超时或收到挂断、中断、终止信号时，脚本会尝试恢复本次配置。断电、强制杀进程或系统服务异常时无法保证恢复。新加的公钥会保留。
+**改 SSH 或防火墙前，请保留当前连接，并确认能使用云厂商控制台。** 向导应用后会给出 3 步验证指引：保持当前窗口不断开、另开新终端测试 SSH 登录、确认能连上后在 3 分钟内回到原窗口输入 `y`。拒绝、超时或收到挂断、中断、终止信号时，脚本会尝试恢复本次配置。断电、强制杀进程或系统服务异常时无法保证恢复。新加的公钥会保留。
 
 ## 功能
 
@@ -48,12 +49,13 @@ bash <(wget -qO- https://raw.githubusercontent.com/dagenduizhanga/vps-init/main/
 
 - 时区默认 `Asia/Singapore`，也可以指定其他时区，例如 `system Asia/Shanghai`
 - 保留运行中的校时服务，必要时启动系统校时服务或安装 Chrony。没有运行中的 systemd 或 OpenRC 时跳过校时，容器请检查宿主机时间
-- 批量补齐缺少的 curl、wget、git、vim、htop、unzip。部分安装失败时，只逐个重试仍缺少的工具
+- 批量补齐缺少的 curl、wget、git、vim、htop、unzip。APT 本地索引 10 分钟内有效且源配置未更新时自动跳过刷新，加快重复初始化；若安装失败会自动强制刷新源并重试
 - 重复运行会自动跳过已完成的项目。有 flock 的系统会阻止本工具同时执行初始化、时区设置和系统更新
-- `system` 成功返回 `0`，校时或工具安装失败时列出待处理项并返回 `3`。可排除原因后重跑。预览只检查本机状态，不测试软件源或网络
+- `system` 成功返回 `0`，校时或工具安装失败时列出待处理项并返回 `3`。可排除原因后重跑。`system --check` 只检查本机状态，不测试软件源或网络
 
 ### 2. SSH 密钥登录
 
+- 运行 `ssh --check` 可先做只读预览，检查配置目录、语法、当前登录策略、已有公钥和无公钥普通用户（非 root 下展示基础环境）
 - 粘贴公钥或从 GitHub 账号导入；逐把校验、按指纹去重，误贴私钥会被拦下
 - 关闭密码登录和键盘交互认证，root 只能用密钥登录。注意这对**所有用户**生效；还没配置公钥的普通用户会被列出来提醒
 - 如果已经用 root 的公钥登录过这台服务器，可运行 `ssh --use-existing`。只有带 `command=`、`from=` 等选项的公钥时，工具无法确认普通登录可用，会停止。公钥路径含符号链接时也会停止
@@ -62,6 +64,7 @@ bash <(wget -qO- https://raw.githubusercontent.com/dagenduizhanga/vps-init/main/
 
 ### 3. 防火墙
 
+- 运行 `firewall --check`（可配合 `--allow`）可先做只读预览，查看当前防火墙、SSH 放行情况、受影响的监听端口及计划动作
 - 只使用已安装的 UFW 或 Firewalld，不擅自安装
 - 从当前连接读取 SSH 端口。控制台操作时，仅在 sshd 配置中端口唯一才自动选择
 - 启用前列出可能受影响的监听端口，由你选择是否一并放行。缺少 `ss` 时会提醒手动核对
@@ -77,22 +80,25 @@ bash <(wget -qO- https://raw.githubusercontent.com/dagenduizhanga/vps-init/main/
 
 ## 命令行用法
 
-每个功能都可以直接用子命令运行，跳过菜单：
+每个功能都可以直接用子命令运行，跳过菜单（菜单状态面板与 `status` 会并行收集系统、SSH、防火墙状态）：
 
 ```bash
 I=https://raw.githubusercontent.com/dagenduizhanga/vps-init/main/install.sh
 
-bash <(curl -fsSL $I) system --check          # 只读预览，也可在最后指定时区
-bash <(curl -fsSL $I) system                   # 系统初始化（默认 Asia/Singapore）
-bash <(curl -fsSL $I) system Asia/Shanghai     # 指定其他时区
-bash <(curl -fsSL $I) ssh                      # SSH 向导
-bash <(curl -fsSL $I) ssh 'ssh-ed25519 AAAA…'  # 直接添加公钥并关闭密码登录，不提问
-bash <(curl -fsSL $I) ssh gh:你的GitHub用户名  # 导入该账号的全部公钥
-bash <(curl -fsSL $I) ssh --use-existing       # 已确认 root 能用现有公钥登录时使用
+bash <(curl -fsSL $I) system --check                 # 只读预览系统初始化，也可在最后指定时区
+bash <(curl -fsSL $I) system                         # 系统初始化（默认 Asia/Singapore）
+bash <(curl -fsSL $I) system Asia/Shanghai           # 指定其他时区
+bash <(curl -fsSL $I) ssh --check                    # 只读预览 SSH 检查与就绪状态
+bash <(curl -fsSL $I) ssh                            # SSH 向导
+bash <(curl -fsSL $I) ssh 'ssh-ed25519 AAAA…'        # 直接添加公钥并关闭密码登录，不提问
+bash <(curl -fsSL $I) ssh gh:你的GitHub用户名        # 导入该账号的全部公钥
+bash <(curl -fsSL $I) ssh --use-existing             # 已确认 root 能用现有公钥登录时使用
+bash <(curl -fsSL $I) firewall --check               # 只读预览防火墙状态与待执行方案
+bash <(curl -fsSL $I) firewall --check --allow 443   # 预览放行指定端口的方案
 bash <(curl -fsSL $I) firewall
-bash <(curl -fsSL $I) firewall --allow 443 53/udp  # 跳过选端口；有修改时仍需确认和新连接验证
-bash <(curl -fsSL $I) update                   # 升级软件包（会先确认；--yes 跳过确认）
-bash <(curl -fsSL $I) status
+bash <(curl -fsSL $I) firewall --allow 443 53/udp    # 跳过选端口；有修改时仍需确认和新连接验证
+bash <(curl -fsSL $I) update                         # 升级软件包（会先确认；--yes 跳过确认）
+bash <(curl -fsSL $I) status                         # 并行查看系统、SSH、防火墙状态
 ```
 
 自动化时建议先检查启动器下载是否成功，再执行。这样第一步网络失败也会返回非零退出码。
